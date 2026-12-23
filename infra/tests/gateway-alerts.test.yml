@@ -357,3 +357,21 @@ tests:
         exp_samples:
           - labels: '{}'
             value: 1
+
+  # A short gap in the rolling failure window keeps the same warning alive,
+  # then resolves once the two-minute hold expires.
+  - interval: 1m
+    input_series:
+      - series: 'gateway_priority_requests_total{job="schwab_gateway",priority_class="protected",operation="option_chain_v1",status="503"}'
+        values: '0 0 3x20'
+    promql_expr_test:
+      - expr: 'count(ALERTS{alertname="SchwabGatewayProtectedRequestFailure",alertstate="firing"}) or vector(0)'
+        eval_time: 12m
+        exp_samples:
+          - labels: '{}'
+            value: 1
+      - expr: 'count(ALERTS{alertname="SchwabGatewayProtectedRequestFailure",alertstate="firing"}) or vector(0)'
+        eval_time: 14m
+        exp_samples:
+          - labels: '{}'
+            value: 0

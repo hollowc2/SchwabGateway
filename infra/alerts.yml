@@ -162,16 +162,20 @@ groups:
             operation=~"quotes_v1|spot_v1|chain_v1|option_chain_v1|history_v1|movers_v1|session_history_v1",
             status=~"503|504"
           }[10m])) >= 3
+        # The incident can briefly dip below the rolling threshold while the
+        # next polling burst is approaching. Keep the same alert alive across
+        # short gaps so Alertmanager can group the incident.
+        keep_firing_for: 2m
         labels:
           severity: warning
         annotations:
           summary: Schwab gateway returned a protected-path failure
           description: >-
             Three or more market-data requests from protected callers returned 503 or
-            504 in the last 10 minutes. A Schwab 429 alone counts twice while
-            ButterflyGuy retries once inside the gateway's cooldown. Check
-            schwab_gateway_upstream_failures_total by cause and the scheduler
-            queue-wait and upstream-timeout counters before increasing consumer load.
+            504 in the last 10 minutes. Requests that arrive during an upstream
+            cooldown can add local 503s. Compare schwab_gateway_upstream_failures_total
+            by cause, schwab_gateway_read_recovery_total by outcome, and the scheduler
+            queue-wait and upstream-timeout counters.
 
       - alert: SchwabGatewayProtectedSchedulerFailure
         # Keep scheduler failures independently observable from HTTP status mapping so

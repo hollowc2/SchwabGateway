@@ -46,7 +46,7 @@ from schwab_token_store import (
 )
 
 from schwab_gateway.failures import classify, upstream_attempts, upstream_failures
-from schwab_gateway.latency import LATENCY_BUCKETS
+from schwab_gateway.latency import LATENCY_BUCKETS, option_chain_stage
 from schwab_gateway.logging import get_logger
 from schwab_gateway.market_calendar import EASTERN
 from schwab_gateway.token_adapter import LockedSchwabClientAdapter
@@ -284,13 +284,15 @@ class LockedSchwabMarketDataProvider:
     async def get_option_chain(self, symbol: str, expiration: dt.date) -> dict[str, Any]:
         def operation(client: Any) -> dict[str, Any]:
             with _closing_session(client):
-                response = client.get_option_chain(
-                    symbol,
-                    from_date=expiration,
-                    to_date=expiration,
-                )
-                response.raise_for_status()
-                payload = response.json()
+                with option_chain_stage.labels(stage="http").time():
+                    response = client.get_option_chain(
+                        symbol,
+                        from_date=expiration,
+                        to_date=expiration,
+                    )
+                    response.raise_for_status()
+                with option_chain_stage.labels(stage="decode").time():
+                    payload = response.json()
                 if not isinstance(payload, dict):
                     raise ValueError("option chain response was not an object")
                 return payload

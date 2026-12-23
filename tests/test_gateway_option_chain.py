@@ -1498,3 +1498,45 @@ async def test_warm_cache_still_fails_closed_when_gateway_is_not_ready() -> None
     assert refused.status_code == 503
     assert refused.json()["error"]["code"] == "gateway_not_ready"
     assert provider.calls == [("SPX", EXPIRATION)]
+
+
+async def test_queued_same_key_chain_shares_one_admission_and_one_provider_call() -> None:
+    from schwab_gateway.api import EXECUTION_SCHEDULER_KEY, QUEUED_CHAINS_KEY
+
+    clock = _Clock()
+    provider = _Provider(_payload())
+    upstream = DirectSchwabOptionChainUpstream(
+        provider, monotonic_clock=clock.monotonic, utcnow=clock.utcnow,
+    )
+    spot = BlockingSpotUpstream()
+    app = create_app(
+        EmptyQuoteUpstream(), single_principal_authenticator(),
+        token_readiness_provider=FakeReadiness(), option_chain_upstream=upstream,
+        spot_upstream=spot, admission_policy=AdmissionPolicy(2, 1),
+    )
+    async with serving(app) as server:
+        async with httpx.AsyncClient(base_url=str(server.make_url("/"))) as client:
+            busy = asyncio.create_task(client.get(
+                "/v1/spot", params={"symbol": "SPX"}, headers=HEADERS
+            ))
+            await spot.entered.wait()
+            first = asyncio.create_task(client.get(
+                "/v1/option-chain", params=CHAIN_PARAMS, headers=HEADERS
+            ))
+            async with asyncio.timeout(1):
+                while not app[QUEUED_CHAINS_KEY]:
+                    await asyncio.sleep(0)
+            second = asyncio.create_task(client.get(
+                "/v1/option-chain", params=CHAIN_PARAMS, headers=HEADERS
+            ))
+            try:
+                await asyncio.sleep(0.05)
+                assert not second.done()
+                assert app[EXECUTION_SCHEDULER_KEY].snapshot().queued_protected == 1
+            finally:
+                spot.release.set()
+            responses = await asyncio.gather(first, second, busy)
+    assert [r.status_code for r in responses] == [200, 200, 503]
+    assert responses[0].json() == responses[1].json()
+    assert provider.calls == [("SPX", EXPIRATION)]
+    assert not app[QUEUED_CHAINS_KEY]

@@ -665,3 +665,31 @@ async def test_priority_request_series_labels_the_callers_class_not_the_route() 
         for line in after.splitlines()
     )
     assert 'gateway_client_requests_total{operation="history_v1",status="401"}' in after
+
+
+async def test_position_quote_key_is_scoped_and_consumer_is_observable() -> None:
+    from schwab_gateway.auth import POSITION_QUOTES_CAPABILITY
+
+    upstream = FakeQuoteUpstream()
+    app = create_app(
+        upstream, single_principal_authenticator(capability=POSITION_QUOTES_CAPABILITY),
+        token_readiness_provider=FakeReadiness(),
+    )
+    async with serving(app) as server:
+        async with httpx.AsyncClient(base_url=str(server.make_url("/"))) as client:
+            headers = {"X-Internal-API-Key": "valid-key"}
+            quotes = await client.get("/v1/quotes", params={
+                "symbols": "XSP   261007P00767000"
+            }, headers=headers)
+            non_option = await client.get("/v1/quotes", params={"symbols": "AAPL"}, headers=headers)
+            chain = await client.get("/v1/option-chain", params={
+                "symbol": "XSP", "expiration": "2026-10-07"
+            }, headers=headers)
+    assert quotes.status_code == 200
+    assert non_option.status_code == 400
+    assert chain.status_code == 403
+    assert upstream.calls == [("XSP   261007P00767000",)]
+    assert api.gateway_consumer_requests.labels(
+        consumer="butterfly-guy", priority_class="protected",
+        operation="quotes_v1", status="200",
+    )._value.get() > 0

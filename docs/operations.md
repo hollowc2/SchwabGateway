@@ -103,10 +103,12 @@ needed. Installing the capture timer does not change resolver configuration.
 
 The gateway never retries a Schwab 429. It fails the read with
 `503 upstream_rate_limited` and a `Retry-After` header, then sheds further reads in
-the same Schwab family locally until the cooldown ends. The cooldown is Schwab's
-`Retry-After`, or 1s when Schwab omits or garbles the header. A long value is passed
-on unshortened; only one above 3600s is capped, so a bad header cannot shed a family
-until restart. No Schwab 429 through 2026-11-22 asked for more than 1s.
+the same Schwab family locally until the cooldown ends. The initial cooldown is
+Schwab's `Retry-After`, or 1s when Schwab omits or garbles the header. Chain
+throttles less than ten seconds apart double the local minimum up to eight
+seconds. An isolated throttle starts again at one second. The provider's longer
+value always wins, with a 3600-second cap. No gateway 429 on December 22 supplied
+a Retry-After header.
 
 | Family | Gateway operations |
 | --- | --- |
@@ -135,10 +137,42 @@ Signals that look alike:
 - The `gateway_upstream_cooldown_armed` log line names the operation, the scope armed
   and whether Schwab sent `Retry-After`.
 
-ButterflyGuy (SDK 0.8.0 pinned) retries a failed read once after 250ms. That retry
-always lands inside the 1s minimum cooldown and is shed locally, so one Schwab 429
-shows as two protected 503s. Direct-mode SPX shares the gateway's Schwab app key and
-token file but not its scheduler or cooldowns; the gateway cannot see its 429s.
+Current ButterflyGuy gateway adapters suppress immediate rate-limit retries and
+resume at their normal polling cadence. Other requests can still arrive during a
+cooldown and return local 503s. Direct-mode SPX shares the gateway's Schwab app key
+and token file but has independent request counters and cooldowns.
+
+## Consumer isolation and shared recording
+
+Issue distinct scoped keys for each strategy's ordinary market-data reads, the
+SPX subminute recorder, post-exit recording, and held-position quotes. Use
+`market_data:read` with protected priority for strategy consumers and background
+priority for recorders. The `market_data:position_quotes` capability permits
+only the quotes endpoint, up to three exact OCC option symbols, and requires
+protected priority. Such reads overtake queued protected collection work in FIFO
+order. Already-running work keeps the serialized worker until completion.
+
+Same-key chain requests queued in the same priority class share one admission.
+A protected request may independently enter the queue when a matching background
+request is waiting, preserving protected priority. Cache lookups and in-flight
+joins continue to bypass worker admission.
+
+- `gateway_consumer_requests_total` identifies configured consumers, priority,
+  operation and HTTP status.
+- `gateway_consumer_failures_total` attributes HTTP failures to bounded reasons,
+  including actual throttles, local cooldown rejections and shared failures.
+- `schwab_gateway_option_chain_stage_seconds` measures HTTP, JSON decode,
+  normalization, cache encoding and response encoding separately.
+- `schwab_gateway_read_recovery_total{outcome="queued_chain_coalesced"}` measures
+  queued duplicates that shared a response.
+
+The December 22 investigation observed 40 gateway chain 429s and 91 direct SPX
+chain 429s. Replaying direct post-exit response timestamps after matching one
+collector response per snapshot gave 15,483 remaining request events. An idealized
+shared eight-second cache needed 2,297 fetches, a projected reduction of 38.5
+requests per minute after exit. Test recorder coverage, timestamps, priority
+latency and combined direct plus gateway traffic over complete sessions before
+rollout.
 
 ## Protected-failure alert rollout
 
