@@ -1498,3 +1498,153 @@ async def test_warm_cache_still_fails_closed_when_gateway_is_not_ready() -> None
     assert refused.status_code == 503
     assert refused.json()["error"]["code"] == "gateway_not_ready"
     assert provider.calls == [("SPX", EXPIRATION)]
+
+
+async def test_queued_same_key_chain_shares_one_admission_and_one_provider_call() -> None:
+    from schwab_gateway.api import EXECUTION_SCHEDULER_KEY, QUEUED_CHAINS_KEY
+
+    clock = _Clock()
+    provider = _Provider(_payload())
+    upstream = DirectSchwabOptionChainUpstream(
+        provider, monotonic_clock=clock.monotonic, utcnow=clock.utcnow,
+    )
+    spot = BlockingSpotUpstream()
+    app = create_app(
+        EmptyQuoteUpstream(), single_principal_authenticator(),
+        token_readiness_provider=FakeReadiness(), option_chain_upstream=upstream,
+        spot_upstream=spot, admission_policy=AdmissionPolicy(2, 1),
+    )
+    async with serving(app) as server:
+        async with httpx.AsyncClient(base_url=str(server.make_url("/"))) as client:
+            busy = asyncio.create_task(client.get(
+                "/v1/spot", params={"symbol": "SPX"}, headers=HEADERS
+            ))
+            await spot.entered.wait()
+            first = asyncio.create_task(client.get(
+                "/v1/option-chain", params=CHAIN_PARAMS, headers=HEADERS
+            ))
+            async with asyncio.timeout(1):
+                while not app[QUEUED_CHAINS_KEY]:
+                    await asyncio.sleep(0)
+            second = asyncio.create_task(client.get(
+                "/v1/option-chain", params=CHAIN_PARAMS, headers=HEADERS
+            ))
+            try:
+                await asyncio.sleep(0.05)
+                assert not second.done()
+                assert app[EXECUTION_SCHEDULER_KEY].snapshot().queued_protected == 1
+            finally:
+                spot.release.set()
+            responses = await asyncio.gather(first, second, busy)
+    assert [r.status_code for r in responses] == [200, 200, 503]
+    assert responses[0].json() == responses[1].json()
+    assert provider.calls == [("SPX", EXPIRATION)]
+    assert not app[QUEUED_CHAINS_KEY]
+
+
+async def test_cancelled_queued_chain_owner_allows_remaining_waiter_to_read() -> None:
+    from aiohttp.test_utils import make_mocked_request
+
+    from schwab_gateway import api
+    from schwab_gateway.auth import InternalPrincipal, PriorityClass, hash_api_key
+
+    clock = _Clock()
+    provider = _Provider(_payload())
+    upstream = DirectSchwabOptionChainUpstream(
+        provider, monotonic_clock=clock.monotonic, utcnow=clock.utcnow,
+    )
+    app = create_app(
+        EmptyQuoteUpstream(), single_principal_authenticator(),
+        token_readiness_provider=FakeReadiness(), option_chain_upstream=upstream,
+        admission_policy=AdmissionPolicy(2, 1),
+    )
+    scheduler = app[api.EXECUTION_SCHEDULER_KEY]
+    release = asyncio.Event()
+    blocker = asyncio.create_task(scheduler.execute(
+        PriorityClass.PROTECTED, "history", release.wait,
+        queue_timeout_seconds=1, execution_timeout_seconds=1,
+    ))
+    principal = InternalPrincipal(
+        "test", hash_api_key("synthetic"), frozenset({"market_data:read"}),
+        PriorityClass.PROTECTED,
+    )
+
+    async def read():
+        request = make_mocked_request(
+            "GET", f"/v1/option-chain?symbol=SPX&expiration={EXPIRATION}", app=app,
+        )
+        request[api.PRINCIPAL_KEY] = principal
+        return await api.option_chain(request)
+
+    owner = asyncio.create_task(read())
+    async with asyncio.timeout(1):
+        while scheduler.snapshot().queued_protected != 1:
+            await asyncio.sleep(0)
+    waiter = asyncio.create_task(read())
+    await asyncio.sleep(0.01)
+    owner.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await owner
+    async with asyncio.timeout(1):
+        while scheduler.snapshot().queued_protected != 1:
+            await asyncio.sleep(0)
+    release.set()
+    result = await waiter
+    await blocker
+    assert result.status == 200
+    assert provider.calls == [("SPX", EXPIRATION)]
+    assert scheduler.snapshot().total == 0
+    assert not app[api.QUEUED_CHAINS_KEY]
+
+
+async def test_protected_chain_never_joins_background_queued_owner() -> None:
+    from aiohttp.test_utils import make_mocked_request
+
+    from schwab_gateway import api
+    from schwab_gateway.auth import InternalPrincipal, PriorityClass, hash_api_key
+
+    clock = _Clock()
+    provider = _Provider(_payload())
+    upstream = DirectSchwabOptionChainUpstream(
+        provider, monotonic_clock=clock.monotonic, utcnow=clock.utcnow,
+    )
+    app = create_app(
+        EmptyQuoteUpstream(), single_principal_authenticator(),
+        token_readiness_provider=FakeReadiness(), option_chain_upstream=upstream,
+        admission_policy=AdmissionPolicy(2, 1),
+    )
+    scheduler = app[api.EXECUTION_SCHEDULER_KEY]
+    release = asyncio.Event()
+    blocker = asyncio.create_task(scheduler.execute(
+        PriorityClass.PROTECTED, "history", release.wait,
+        queue_timeout_seconds=1, execution_timeout_seconds=1,
+    ))
+    completion_order = []
+
+    async def read(priority):
+        request = make_mocked_request(
+            "GET", f"/v1/option-chain?symbol=SPX&expiration={EXPIRATION}", app=app,
+        )
+        request[api.PRINCIPAL_KEY] = InternalPrincipal(
+            priority.value, hash_api_key(priority.value),
+            frozenset({"market_data:read"}), priority,
+        )
+        response = await api.option_chain(request)
+        completion_order.append(priority)
+        return response
+
+    background = asyncio.create_task(read(PriorityClass.BACKGROUND))
+    async with asyncio.timeout(1):
+        while scheduler.snapshot().queued_background != 1:
+            await asyncio.sleep(0)
+    protected = asyncio.create_task(read(PriorityClass.PROTECTED))
+    async with asyncio.timeout(1):
+        while scheduler.snapshot().queued_protected != 1:
+            await asyncio.sleep(0)
+    release.set()
+    responses = await asyncio.gather(protected, background)
+    await blocker
+    assert [response.status for response in responses] == [200, 200]
+    assert completion_order == [PriorityClass.PROTECTED, PriorityClass.BACKGROUND]
+    assert provider.calls == [("SPX", EXPIRATION)]
+    assert scheduler.snapshot().total == 0

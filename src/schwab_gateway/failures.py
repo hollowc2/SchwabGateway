@@ -85,6 +85,8 @@ def classify(exc: BaseException) -> FailureMetadata:
 
 
 ACCOUNT_WIDE = 'account'
+CHAIN_THROTTLE_CLUSTER_SECONDS = 10.0
+MAX_CHAIN_COOLDOWN_BACKOFF_SECONDS = 8.0
 
 
 class ReadCooldowns:
@@ -104,6 +106,8 @@ class ReadCooldowns:
 
     def __init__(self) -> None:
         self._until: dict[str, float] = {}
+        self._last_chain_throttle: float | None = None
+        self._chain_backoff = 1.0
 
     def remaining(self, family: str | None, now: float) -> float:
         scopes = (ACCOUNT_WIDE,) if family is None else (family, ACCOUNT_WIDE)
@@ -111,6 +115,18 @@ class ReadCooldowns:
 
     def arm(self, family: str | None, seconds: float, now: float) -> str:
         """Start or extend a cooldown and return the scope that was armed."""
+        if family == "chains":
+            if (
+                self._last_chain_throttle is not None
+                and now - self._last_chain_throttle < CHAIN_THROTTLE_CLUSTER_SECONDS
+            ):
+                self._chain_backoff = min(
+                    self._chain_backoff * 2, MAX_CHAIN_COOLDOWN_BACKOFF_SECONDS
+                )
+                seconds = max(seconds, self._chain_backoff)
+            else:
+                self._chain_backoff = 1.0
+            self._last_chain_throttle = now
         other_family_cooling = any(
             scope not in (family, ACCOUNT_WIDE) and until > now
             for scope, until in self._until.items()

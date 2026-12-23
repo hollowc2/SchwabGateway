@@ -28,6 +28,7 @@ from schwab_gateway_sdk.models import (
     SpotV1,
 )
 
+from schwab_gateway.latency import option_chain_stage
 from schwab_gateway.market_calendar import (
     EARLY_CLOSE_SESSION_END,
     EASTERN,
@@ -1234,17 +1235,19 @@ class DirectSchwabOptionChainUpstream:
         except Exception as exc:
             raise UpstreamUnavailableError("Schwab option chain request failed") from exc
         try:
-            chain = normalize_schwab_option_chain(
-                symbol,
-                payload,
-                expiration,
-                received_at=self._utcnow(),
-                stale_after_seconds=self._stale_after_seconds,
-            )
+            with option_chain_stage.labels(stage="normalize").time():
+                chain = normalize_schwab_option_chain(
+                    symbol,
+                    payload,
+                    expiration,
+                    received_at=self._utcnow(),
+                    stale_after_seconds=self._stale_after_seconds,
+                )
         except ValueError as exc:
             raise UpstreamMalformedError("Schwab option chain response was invalid") from exc
         now = self._monotonic_clock()
-        payload_size = len(chain.model_dump_json().encode())
+        with option_chain_stage.labels(stage="cache_encode").time():
+            payload_size = len(chain.model_dump_json().encode())
         if payload_size <= self._cache_max_bytes:
             previous = self._cache.pop(key, None)
             if previous is not None:

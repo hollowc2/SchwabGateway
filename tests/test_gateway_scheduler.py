@@ -552,3 +552,30 @@ def test_scheduler_initializes_zero_metric_series_for_both_classes() -> None:
             ("protected", "option_chain"),
             ("protected", "history"),
         } <= seeded
+
+
+async def test_position_quotes_overtake_queued_collectors_but_not_running_work() -> None:
+    scheduler = ExecutionScheduler(AdmissionPolicy(protected_capacity=5, background_capacity=2))
+    probe = ConcurrencyProbe()
+    release = asyncio.Event()
+    running = submit(scheduler, PriorityClass.PROTECTED, "running", lambda: probe.call(
+        "running", release=release
+    ))
+    await wait_for(lambda: probe.started == ["running"])
+    collector = submit(scheduler, PriorityClass.PROTECTED, "option_chain", lambda: probe.call(
+        "collector"
+    ))
+    await wait_for(lambda: scheduler.snapshot().queued_protected == 1)
+    urgent = [
+        asyncio.create_task(scheduler.execute(
+            PriorityClass.PROTECTED, "quotes", lambda name=name: probe.call(name),
+            queue_timeout_seconds=1, execution_timeout_seconds=1, position_critical=True,
+        ))
+        for name in ("held-1", "held-2")
+    ]
+    await wait_for(lambda: scheduler.snapshot().queued_protected == 3)
+    release.set()
+    await asyncio.gather(running, collector, *urgent)
+    assert probe.started == ["running", "held-1", "held-2", "collector"]
+    assert probe.maximum == 1
+    assert scheduler.snapshot().total == 0

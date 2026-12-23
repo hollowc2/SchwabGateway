@@ -250,23 +250,44 @@ async def test_cached_chain_is_still_served_during_a_chain_cooldown() -> None:
 
 
 async def test_sdk_sees_the_gateway_cooldown_when_schwab_omits_retry_after() -> None:
-    provider = _ThrottledChainProvider(_payload())
-    provider.release.set()
-    upstream = DirectSchwabOptionChainUpstream(provider)
+    class ThrottleOnce(_Provider):
+        async def get_option_chain(self, symbol, expiration):
+            payload = await super().get_option_chain(symbol, expiration)
+            if len(self.calls) == 1:
+                request = httpx.Request("GET", "https://synthetic.invalid/chains")
+                response = httpx.Response(429, request=request)
+                raise SchwabClientOperationError(
+                    "Schwab client operation failed",
+                    classify(httpx.HTTPStatusError("429", request=request, response=response)),
+                )
+            return payload
+
+    clock = _Clock()
+    provider = ThrottleOnce(_payload())
+    upstream = DirectSchwabOptionChainUpstream(
+        provider, monotonic_clock=clock.monotonic, utcnow=clock.utcnow
+    )
     async with serving(_one_slot_app(upstream, FakeReadiness())) as server:
         sdk = GatewayMarketDataClient(str(server.make_url("/")), "valid-key")
         try:
             with pytest.raises(GatewayRateLimitError) as upstream_429:
                 await sdk.get_option_chain("SPX", EXPIRATION)
+            assert upstream_429.value.retry_after_seconds == 1
             with pytest.raises(GatewayRateLimitError) as local:
                 await sdk.get_option_chain("SPX", EXPIRATION)
+            assert local.value.retry_after_seconds == 1
+            assert len(provider.calls) == 1
+
+            await asyncio.sleep(local.value.retry_after_seconds)
+            recovered = await sdk.get_option_chain("SPX", EXPIRATION)
         finally:
             await sdk.close()
 
-    assert upstream_429.value.retry_after_seconds == local.value.retry_after_seconds == 1
-    # SDKs older than 0.8.1 (ButterflyGuy pins 0.8.0) see the same base class.
+    # Older SDKs and generic exception handlers see the same base class.
     assert isinstance(local.value, GatewayUnavailableError)
-    assert len(provider.calls) == 1
+    assert recovered.option_chain.symbol == "SPX"
+    assert not recovered.option_chain.stale
+    assert provider.calls == [("SPX", EXPIRATION)] * 2
 
 
 class _LongRetryAfterProvider(_BlockingProvider):
@@ -310,3 +331,16 @@ async def test_long_retry_after_is_never_reported_as_the_default_cooldown(http_d
     assert upstream_429.value.retry_after_seconds >= 120
     assert local.value.retry_after_seconds >= 119
     assert len(provider.calls) == 1
+
+
+def test_repeated_chain_throttles_back_off_without_affecting_quotes() -> None:
+    cooldowns = ReadCooldowns()
+    for now, seconds in ((0.0, 1), (2.0, 2), (5.0, 4), (10.0, 8), (19.0, 8)):
+        assert cooldowns.arm("chains", 1, now=now) == "chains"
+        assert cooldowns.remaining("chains", now) == seconds
+        assert cooldowns.remaining("quotes", now) == 0
+    # Long provider instructions are honored, and a quiet period resets the backoff.
+    assert cooldowns.arm("chains", 120, now=30) == "chains"
+    assert cooldowns.remaining("chains", 30) == 120
+    assert cooldowns.arm("chains", 1, now=151) == "chains"
+    assert cooldowns.remaining("chains", 151) == 1

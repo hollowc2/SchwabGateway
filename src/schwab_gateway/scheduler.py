@@ -124,6 +124,7 @@ class _Job:
     request_deadline: float | None
     started: asyncio.Future[None]
     result: asyncio.Future[Any]
+    position_critical: bool = False
     state: Literal["queued", "running", "finished"] = "queued"
     caller_cancelled: bool = False
     queue_timed_out: bool = False
@@ -207,9 +208,14 @@ class ExecutionScheduler:
         queue_timeout_seconds: float,
         execution_timeout_seconds: float,
         request_deadline: float | None = None,
+        position_critical: bool = False,
     ) -> T:
         if not isinstance(priority, PriorityClass):
             raise ValueError("unknown gateway priority class")
+        if position_critical and (
+            priority is not PriorityClass.PROTECTED or operation_name != "quotes"
+        ):
+            raise ValueError("position-critical work must be protected quotes")
         if not operation_name:
             raise ValueError("scheduler operation name is required")
         for value, label in (
@@ -234,6 +240,7 @@ class ExecutionScheduler:
             request_deadline=request_deadline,
             started=loop.create_future(),
             result=loop.create_future(),
+            position_critical=position_critical,
         )
         job.started.add_done_callback(_consume_future_exception)
         job.result.add_done_callback(_consume_future_exception)
@@ -250,7 +257,17 @@ class ExecutionScheduler:
                 )
                 raise SchedulerCapacityError("gateway request capacity is unavailable")
             self._allocated[priority] += 1
-            self._queues[priority].append(job)
+            queue = self._queues[priority]
+            if position_critical:
+                # Maintain FIFO order among position reads and let them overtake
+                # queued collectors. Running work remains non-preemptible.
+                index = next(
+                    (index for index, queued in enumerate(queue) if not queued.position_critical),
+                    len(queue),
+                )
+                queue.insert(index, job)
+            else:
+                queue.append(job)
             self._idle.clear()
             self._update_class_metrics(priority)
             self._dispatch_locked()

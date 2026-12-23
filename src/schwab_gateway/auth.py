@@ -14,7 +14,8 @@ from typing import Any
 
 from aiohttp import web
 
-KNOWN_CAPABILITIES = frozenset({"market_data:read"})
+POSITION_QUOTES_CAPABILITY = "market_data:position_quotes"
+KNOWN_CAPABILITIES = frozenset({"market_data:read", POSITION_QUOTES_CAPABILITY})
 # Retained as documentation and compatibility metadata only. New validated application
 # IDs are accepted without a server release.
 KNOWN_CLIENT_IDS = frozenset(
@@ -61,6 +62,11 @@ class InternalPrincipal:
         unknown = self.capabilities - KNOWN_CAPABILITIES
         if unknown:
             raise ValueError(f"unknown gateway capabilities: {sorted(unknown)}")
+        if (
+            POSITION_QUOTES_CAPABILITY in self.capabilities
+            and self.priority_class is not PriorityClass.PROTECTED
+        ):
+            raise ValueError("position quotes require protected priority")
 
 
 class InternalKeyAuthenticator:

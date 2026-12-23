@@ -42,6 +42,7 @@ from schwab_gateway.admission import (
 )
 from schwab_gateway.auth import (
     AUTHENTICATOR_KEY,
+    POSITION_QUOTES_CAPABILITY,
     PRINCIPAL_KEY,
     InternalKeyAuthenticator,
     PriorityClass,
@@ -55,7 +56,7 @@ from schwab_gateway.failures import (
     read_recovery,
     upstream_failures,
 )
-from schwab_gateway.latency import LATENCY_BUCKETS
+from schwab_gateway.latency import LATENCY_BUCKETS, option_chain_stage
 from schwab_gateway.logging import get_logger
 from schwab_gateway.order_book_store import OrderBookSnapshotStore, OrderBookVenue
 from schwab_gateway.scheduler import (
@@ -64,7 +65,7 @@ from schwab_gateway.scheduler import (
     SchedulerQueueTimeoutError,
     SchedulerUpstreamTimeoutError,
 )
-from schwab_gateway.symbols import SYMBOL_PATTERN, is_quote_symbol
+from schwab_gateway.symbols import SYMBOL_PATTERN, is_option_symbol, is_quote_symbol
 from schwab_gateway.upstream import (
     ChainMetadataUpstream,
     HistoryUpstream,
@@ -135,6 +136,16 @@ gateway_priority_requests = Counter(
     "Authenticated gateway requests by the caller's priority class",
     ["priority_class", "operation", "status"],
 )
+gateway_consumer_requests = Counter(
+    "gateway_consumer_requests_total",
+    "Authenticated requests by configured consumer, priority, operation and status",
+    ["consumer", "priority_class", "operation", "status"],
+)
+gateway_consumer_failures = Counter(
+    "gateway_consumer_failures_total",
+    "Authenticated failed requests by bounded internal failure reason",
+    ["consumer", "priority_class", "operation", "reason"],
+)
 gateway_latency = Histogram(
     "gateway_client_request_latency_seconds",
     "Internal gateway request latency",
@@ -194,6 +205,8 @@ SESSION_HISTORY_UPSTREAM_KEY = web.AppKey(
     "gateway_session_history_upstream", SessionHistoryUpstream
 )
 READ_COOLDOWNS_KEY = web.AppKey("gateway_read_cooldowns", ReadCooldowns)
+QUEUED_CHAINS_KEY = web.AppKey("gateway_queued_chains", dict)
+FAILURE_REASON_KEY = web.ResponseKey("gateway_failure_reason", str)
 # The Schwab endpoint family each scheduler operation calls. A 429 cools only its own
 # family (see ``ReadCooldowns``). The chain summary and the full chain are the same
 # ``/chains`` read. Spot is a single-symbol ``/quotes`` read; grouping it with batch
@@ -314,19 +327,26 @@ READINESS_UNAVAILABLE_REASON = "token_readiness_unavailable"
 def _json(model: BaseModel, *, status: int = 200) -> web.Response:
     # Pydantic's native encoder is ~2.5x faster than model_dump + json.dumps on a large
     # option chain, and emits the same JSON document.
-    return web.Response(
-        text=model.model_dump_json(), status=status, content_type="application/json"
-    )
+    if isinstance(model, OptionChainResponseV1):
+        with option_chain_stage.labels(stage="http_encode").time():
+            payload = model.model_dump_json()
+    else:
+        payload = model.model_dump_json()
+    return web.Response(text=payload, status=status, content_type="application/json")
 
 
-def _error(code: str, message: str, status: int) -> web.Response:
-    return web.json_response(
+def _error(
+    code: str, message: str, status: int, *, reason: str | None = None
+) -> web.Response:
+    response = web.json_response(
         {
             "schema_version": "1.0",
             "error": {"code": code, "message": message},
         },
         status=status,
     )
+    response[FAILURE_REASON_KEY] = reason or code
+    return response
 
 
 def _parse_symbols(request: web.Request, *, allow_options: bool = False) -> tuple[str, ...]:
@@ -466,7 +486,12 @@ def _market_data_handler(handler: Handler) -> Handler:
 
     @functools.wraps(handler)
     async def checked(request: web.Request) -> web.StreamResponse:
-        denied = require_capability(request, "market_data:read")
+        principal = request[PRINCIPAL_KEY]
+        position_quotes = (
+            handler.__name__ == "quotes"
+            and POSITION_QUOTES_CAPABILITY in principal.capabilities
+        )
+        denied = None if position_quotes else require_capability(request, "market_data:read")
         if denied is not None:
             return denied
         try:
@@ -481,6 +506,7 @@ def _market_data_handler(handler: Handler) -> Handler:
 async def audit_middleware(request: web.Request, handler: Handler) -> web.StreamResponse:
     started = time.perf_counter()
     status = 500
+    response = None
     operation = request.match_info.route.name or "unknown"
     try:
         response = await handler(request)
@@ -506,6 +532,19 @@ async def audit_middleware(request: web.Request, handler: Handler) -> web.Stream
                 operation=operation,
                 status=str(status),
             ).inc()
+            gateway_consumer_requests.labels(
+                consumer=principal.client_id, priority_class=principal.priority_class.value,
+                operation=operation, status=str(status),
+            ).inc()
+            if status >= 400:
+                reason = (
+                    response.get(FAILURE_REASON_KEY, f"http_{status}")
+                    if response is not None else f"http_{status}"
+                )
+                gateway_consumer_failures.labels(
+                    consumer=principal.client_id, priority_class=principal.priority_class.value,
+                    operation=operation, reason=reason,
+                ).inc()
         gateway_latency.labels(operation=operation).observe(elapsed)
         if status >= 400 or operation not in UNLOGGED_SUCCESSFUL_OPERATIONS:
             fields: dict[str, object] = {}
@@ -627,6 +666,10 @@ async def execution_scheduler_context(app: web.Application) -> AsyncIterator[Non
 async def quotes(request: web.Request) -> web.Response:
     symbols = _parse_symbols(request, allow_options=True)
     allow_partial = _parse_allow_partial(request)
+    if POSITION_QUOTES_CAPABILITY in request[PRINCIPAL_KEY].capabilities and (
+        len(symbols) > 3 or not all(is_option_symbol(symbol) for symbol in symbols)
+    ):
+        raise _InvalidRequestError("position quotes require up to three exact option symbols")
 
     async def build_response() -> BaseModel:
         result = await request.app[UPSTREAM_KEY].get_quotes(symbols)
@@ -701,20 +744,21 @@ def _arm_cooldown(request: web.Request, operation_name: str, failure: FailureMet
     """Record one observed Schwab 429. Called only where an upstream call ran."""
     seconds = _cooldown_seconds(failure)
     family = SCHWAB_THROTTLE_FAMILIES.get(operation_name)
-    scope = request.app[READ_COOLDOWNS_KEY].arm(
-        family, seconds, asyncio.get_running_loop().time()
-    )
+    cooldowns = request.app[READ_COOLDOWNS_KEY]
+    now = asyncio.get_running_loop().time()
+    scope = cooldowns.arm(family, seconds, now)
     log.warning(
         "gateway_upstream_cooldown_armed",
         operation=operation_name,
         scope=scope,
-        cooldown_seconds=seconds,
+        cooldown_seconds=cooldowns.remaining(family, now),
         retry_after_provided=failure.retry_after is not None,
     )
 
 
 def _failure_response(
-    request: web.Request, exc: BaseException, message: str, operation_name: str
+    request: web.Request, exc: BaseException, message: str, operation_name: str,
+    *, shared: bool = False,
 ) -> web.Response:
     """Map a failure to its response. Never arms or extends a cooldown.
 
@@ -726,7 +770,12 @@ def _failure_response(
         remaining = request.app[READ_COOLDOWNS_KEY].remaining(
             SCHWAB_THROTTLE_FAMILIES.get(operation_name), asyncio.get_running_loop().time()
         )
-        response = _error("upstream_rate_limited", message, 503)
+        reason = "upstream_rate_limited"
+        if isinstance(exc, _RateLimitedReadError):
+            reason = "cooldown_rejected"
+        elif shared:
+            reason = "shared_upstream_rate_limited"
+        response = _error("upstream_rate_limited", message, 503, reason=reason)
         response.headers["Retry-After"] = str(
             math.ceil(max(remaining, _cooldown_seconds(failure)))
         )
@@ -795,7 +844,10 @@ async def _serve_upstream(
             cooldown = cooldowns.remaining(family, loop.time())
             if cooldown > 0:
                 read_recovery.labels(outcome="cooldown_rejected").inc()
-                response = _error("upstream_rate_limited", unavailable_message, 503)
+                response = _error(
+                    "upstream_rate_limited", unavailable_message, 503,
+                    reason="cooldown_rejected",
+                )
                 response.headers["Retry-After"] = str(math.ceil(cooldown))
                 return response
             try:
@@ -809,6 +861,10 @@ async def _serve_upstream(
                     execution_timeout_seconds=request.app[UPSTREAM_TIMEOUT_KEY]
                     if attempt == 0 else max(.001, deadline - loop.time()),
                     request_deadline=deadline if attempt else None,
+                    position_critical=(
+                        operation_name == "quotes"
+                        and POSITION_QUOTES_CAPABILITY in principal.capabilities
+                    ),
                 )
                 break
             except UpstreamUnavailableError as exc:
@@ -908,7 +964,71 @@ async def option_chain(request: web.Request) -> web.Response:
         result = await upstream.get_option_chain(symbol, expiration)
         return _option_chain_response(result, symbol, expiration)
 
-    return await _serve_upstream(request, "option_chain", build_response)
+    if not (
+        callable(getattr(upstream, "cached_option_chain", None))
+        and callable(getattr(upstream, "join_inflight_option_chain", None))
+    ):
+        return await _serve_upstream(request, "option_chain", build_response)
+
+    # Reuse work that is still waiting for the worker. Scope joins to the same
+    # priority so a protected caller never inherits a background queue deadline.
+    key = (symbol, expiration, request[PRINCIPAL_KEY].priority_class)
+    pending = request.app[QUEUED_CHAINS_KEY]
+    loop = asyncio.get_running_loop()
+    queue_budget = request.app[
+        PROTECTED_QUEUE_TIMEOUT_KEY
+        if key[2] is PriorityClass.PROTECTED else BACKGROUND_QUEUE_TIMEOUT_KEY
+    ]
+    deadline = loop.time() + queue_budget + request.app[UPSTREAM_TIMEOUT_KEY]
+    waited = False
+    while (existing := pending.get(key)) is not None:
+        not_ready = await _not_ready_response(request.app)
+        if not_ready is not None:
+            return not_ready
+        # A cancelled owner leaves a sentinel so remaining callers can re-admit.
+        # Each caller owns its own response object and audit record.
+        waited = True
+        try:
+            async with asyncio.timeout_at(deadline):
+                response = await asyncio.shield(existing)
+        except TimeoutError:
+            return _error(
+                "gateway_queue_timeout", "shared option chain wait timed out", 503,
+                reason="coalesced_wait_timeout",
+            )
+        if response is not None:
+            read_recovery.labels(outcome="queued_chain_coalesced").inc()
+            copy = web.Response(
+                body=response.body, status=response.status, headers=response.headers
+            )
+            reason = response.get(FAILURE_REASON_KEY)
+            if reason is not None:
+                copy[FAILURE_REASON_KEY] = (
+                    "shared_upstream_rate_limited"
+                    if reason == "upstream_rate_limited" else reason
+                )
+            return copy
+    future = loop.create_future()
+    pending[key] = future
+    response = None
+    try:
+        if waited:
+            # A previous owner disappeared. Do not restart this caller's full
+            # deadline while re-admitting its still-needed read.
+            try:
+                async with asyncio.timeout_at(deadline):
+                    response = await _serve_upstream(request, "option_chain", build_response)
+            except TimeoutError:
+                response = _error(
+                    "gateway_queue_timeout", "shared option chain wait timed out", 503,
+                    reason="coalesced_wait_timeout",
+                )
+        else:
+            response = await _serve_upstream(request, "option_chain", build_response)
+        return response
+    finally:
+        del pending[key]
+        future.set_result(response)
 
 
 def _option_chain_response(
@@ -954,7 +1074,9 @@ async def _serve_option_chain_without_worker(
         return _error("upstream_timeout", UPSTREAM_TIMEOUT_MESSAGE, 504)
     except UpstreamUnavailableError as exc:
         # A joined fetch's 429 was armed once by the request that dispatched it.
-        return _failure_response(request, exc, UPSTREAM_UNAVAILABLE_MESSAGE, "option_chain")
+        return _failure_response(
+            request, exc, UPSTREAM_UNAVAILABLE_MESSAGE, "option_chain", shared=True
+        )
     except (UpstreamMalformedError, ValueError):
         return _error("upstream_malformed", UPSTREAM_MALFORMED_MESSAGE, 502)
     return _json(response)
@@ -1170,6 +1292,12 @@ def create_app(
     )
     app[AUTHENTICATOR_KEY] = authenticator
     app[READ_COOLDOWNS_KEY] = ReadCooldowns()
+    app[QUEUED_CHAINS_KEY] = {}
+    for outcome in (
+        "connection_retry", "connection_exhausted", "cooldown_rejected",
+        "queued_chain_coalesced",
+    ):
+        read_recovery.labels(outcome=outcome).inc(0)
     app[UPSTREAM_TIMEOUT_KEY] = upstream_timeout_seconds
     app[PROTECTED_QUEUE_TIMEOUT_KEY] = protected_queue_timeout_seconds
     app[BACKGROUND_QUEUE_TIMEOUT_KEY] = background_queue_timeout_seconds
